@@ -1,0 +1,2 @@
+-keep class com.kodalith.ide.MainActivity { *; }
+-dontwarn okhttp3.**

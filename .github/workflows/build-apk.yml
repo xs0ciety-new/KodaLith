@@ -1,0 +1,128 @@
+name: Build KodaLith Android APK (V1+V2+V3 Signed)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter Stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Cache Gradle Packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'android/**/*.gradle*') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Redirect Maven Central to Google Mirror (Zero-Conflict)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/mirrors.gradle
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          gradle.settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains("repo.maven.apache.org")) {
+                      repo.url = settings.providers.provider { new URI(mirrorUrl) }.get()
+                  }
+              }
+              settings.dependencyResolutionManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains("repo.maven.apache.org")) {
+                      repo.url = settings.providers.provider { new URI(mirrorUrl) }.get()
+                  }
+              }
+          }
+          EOF
+
+      - name: Bootstrap Missing Android Platform Files (Preserve Custom Config)
+        run: |
+          if [ ! -f android/gradlew ] || [ ! -f android/settings.gradle.kts ]; then
+            mkdir -p /tmp/kodalith_custom
+            cp -r android/app/src/main/AndroidManifest.xml /tmp/kodalith_custom/ || true
+            cp -r android/app/src/main/kotlin /tmp/kodalith_custom/ || true
+            cp -r android/app/src/main/res/xml /tmp/kodalith_custom/ || true
+            cp android/app/build.gradle.kts /tmp/kodalith_custom/ || true
+            cp android/app/proguard-rules.pro /tmp/kodalith_custom/ || true
+            flutter create --platforms=android --org com.kodalith.ide .
+            cp -f /tmp/kodalith_custom/AndroidManifest.xml android/app/src/main/AndroidManifest.xml || true
+            cp -rf /tmp/kodalith_custom/kotlin/* android/app/src/main/kotlin/ || true
+            mkdir -p android/app/src/main/res/xml
+            cp -rf /tmp/kodalith_custom/xml/* android/app/src/main/res/xml/ || true
+            cp -f /tmp/kodalith_custom/build.gradle.kts android/app/build.gradle.kts || true
+            cp -f /tmp/kodalith_custom/proguard-rules.pro android/app/proguard-rules.pro || true
+          fi
+
+      - name: Configure V1+V2+V3 Release Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+            cat <<EOF > android/key.properties
+          storePassword=$STORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+            echo "Using repository secret keystore (production signing)."
+          else
+            keytool -genkeypair -v \
+              -keystore android/app/kodalith-release.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias kodalith \
+              -storepass kodalith123456 \
+              -keypass kodalith123456 \
+              -dname "CN=KodaLith, OU=IDE, O=KodaLith, L=Jakarta, S=JK, C=ID"
+            cat <<EOF > android/key.properties
+          storePassword=kodalith123456
+          keyPassword=kodalith123456
+          keyAlias=kodalith
+          storeFile=kodalith-release.jks
+          EOF
+            echo "No keystore secrets set — generated temporary V1+V2+V3 release keystore for testing."
+          fi
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Universal APK (All Devices / CPUs)
+        run: flutter build apk --release
+
+      - name: Build Split-Per-ABI APKs (Lighter for Low-End Phones)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Verify APK Signature Scheme (V1 / V2 / V3)
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          echo "Using: $APKSIGNER"
+          "$APKSIGNER" verify --verbose build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KodaLith-Android-APKs
+          path: build/app/outputs/flutter-apk/*.apk
+          retention-days: 30
